@@ -3785,8 +3785,9 @@ function doFinishWorkout() {
     // A rotation pass this app manages starts its next pass the moment the last session lands
     // (lib/rotation.js). A planner's queue is left alone: it completes and waits for its writer.
     refillAfter(s, w)
-    // Rotate exercises: routines with `vary` on move each slot to its next backup (lib/routine-backups.js).
-    if (!past) rotateRoutines(s, w)
+    // Rotate exercises: routines with `vary` on move each slot on to the next exercise in its rotation (lib/routine-backups.js).
+    // An exercise added after the switch went on gets its rotation filled in here.
+    if (!past) rotateRoutines(s, w, { index: EXIDX, list: EXDB, allowed: e => !activeProfile(s) || exAvailable(s, e) })
   })
   useStore.getState().autoBackupNow()
   useUI.getState().stopRest()

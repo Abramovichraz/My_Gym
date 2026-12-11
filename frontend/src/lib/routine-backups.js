@@ -5,6 +5,7 @@
 // one tap (#649). Nothing else reads it, and a routine entry without it is exactly what it was.
 
 import { replaceSlotExercise } from './routines.js'
+import V13_IDS from './catalogue-v13-ids.json' with { type: 'json' }
 
 export const MAX_BACKUPS = 5
 
@@ -57,10 +58,14 @@ export function rotateSlot(slot, S, rid) {
 }
 
 /** After workout `w` lands in draft state `s`: rotate the routines it came from that have `vary` on. */
-export function rotateRoutines(s, w) {
+export function rotateRoutines(s, w, fill) {
   for (const rid of w?.routineIds || []) {
     const r = (s.routines || []).find(x => x.id === rid)
-    if (r?.vary && Array.isArray(r.ex)) r.ex = r.ex.map(slot => rotateSlot(slot, s, rid))
+    if (!r?.vary || !Array.isArray(r.ex)) continue
+    // An exercise added after the switch went on gets its rotation now (fillRotation), so no slot
+    // of a rotating routine stays the same for good just because it came later.
+    if (fill) fillRotation(r, fill)
+    r.ex = r.ex.map(slot => rotateSlot(slot, s, rid))
   }
 }
 
@@ -95,3 +100,103 @@ export function suggestBackups(ex, list, n = 2, allowed = () => true) {
   }
   return out.map(x => x.id)
 }
+
+// The exercises openGym shipped before v1.4.0: the familiar core of the catalogue, the ones a gym
+// actually has. A rotation picks from these, so it never lands on an obscure variation.
+const CLASSIC = new Set(V13_IDS)
+const GYM_EQ = new Set(['barbell', 'dumbbell', 'cable', 'leverage machine', 'smith machine', 'ez barbell', 'sled machine', 'body weight'])
+const EQ_RANK = ['barbell', 'dumbbell', 'cable', 'leverage machine', 'body weight', 'ez barbell', 'smith machine', 'sled machine']
+
+// Movements that can stand in for each other in one slot of a routine: a press for a press, an
+// isolation for an isolation, so a slot keeps its job in the session while the lift changes.
+// A name belongs to the longest phrase it holds ("incline bench press" before "bench press").
+const FAMILIES = [
+  ['bench press', 'incline bench press', 'decline bench press', 'chest press', 'push-up', 'chest dip'],
+  ['fly', 'incline fly', 'cable crossover', 'pec deck'],
+  ['shoulder press', 'overhead press', 'military press', 'arnold press', 'push press'],
+  ['lateral raise', 'upright row', 'front raise'],
+  ['rear delt fly', 'rear delt raise', 'face pull', 'rear delt row'],
+  ['lat pulldown', 'pulldown', 'pull-up', 'chin-up'],
+  ['bent over row', 'seated row', 'pendlay row', 't-bar row', 'incline row', 'inverted row'],
+  ['curl', 'hammer curl', 'preacher curl', 'concentration curl', 'incline curl', 'spider curl', 'drag curl'],
+  ['pushdown', 'triceps extension', 'lying triceps extension', 'overhead triceps extension', 'kickback', 'close-grip bench press', 'triceps dip'],
+  ['squat', 'front squat', 'goblet squat', 'hack squat', 'leg press', 'split squat', 'lunge', 'step-up'],
+  ['romanian deadlift', 'deadlift', 'stiff leg deadlift', 'good morning', 'hip thrust', 'glute bridge'],
+  ['leg extension', 'sissy squat'],
+  ['leg curl', 'lying leg curl', 'seated leg curl', 'nordic curl'],
+  ['standing calf raise', 'seated calf raise', 'calf press', 'donkey calf raise', 'calf raise'],
+  ['crunch', 'sit-up', 'leg raise', 'knee raise', 'russian twist', 'ab rollout'],
+  ['shrug'],
+]
+const PHRASES = FAMILIES.flatMap((f, i) => f.map(p => [p, i])).sort((a, b) => b[0].length - a[0].length)
+/** `[phrase, family]` of the movement a name describes, or null. */
+const movementOf = n => {
+  const s = ` ${words(n).join(' ')} `
+  return PHRASES.find(([p]) => s.includes(` ${p} `)) || null
+}
+
+/**
+ * Up to `n` exercises a slot rotates through (the `vary` switch, rotation by muscle): other
+ * movements of the same kind for the same body part, one exercise per movement, so Chest day runs
+ * bench press, then incline press, then dips, and back. Only lifts from the catalogue's familiar
+ * core, on gym equipment, never one already in the routine (`exclude`), and a timed hold only for
+ * a hold. When there are too few other movements, the same movement on other equipment fills the
+ * rest (suggestBackups), so the slot still varies.
+ */
+export function suggestRotation(ex, list, n = 3, allowed = () => true, exclude = []) {
+  if (!ex) return []
+  const own = movementOf(ex.n)
+  const out = []
+  if (own) {
+    const best = new Map()
+    const ok = x => x.bp === ex.bp && x.id !== ex.id && !exclude.includes(x.id) && CLASSIC.has(x.id)
+      && (x.cat === 'strength' || x.cat === 'calisthenics') && GYM_EQ.has(x.eq) && !!x.hd === !!ex.hd
+      && !ODD.test(x.n) && allowed(x)
+    // The plain version first: few words beyond the movement and the equipment, common kit, and
+    // a loaded lift for a loaded slot (bodyweight only where the slot is bodyweight already).
+    const extra = x => { const m = movementOf(x.n); return words(x.n).filter(w => !EQ_WORDS.has(w) && !(m && m[0].split(' ').includes(w))).length }
+    const rank = x => EQ_RANK.indexOf(x.eq) + extra(x) * 3 + (x.eq === 'body weight' && ex.eq !== 'body weight' ? 4 : 0)
+    for (const x of list.filter(ok).sort((a, b) => rank(a) - rank(b) || a.n.localeCompare(b.n))) {
+      const m = movementOf(x.n)
+      if (m && m[1] === own[1] && m[0] !== own[0] && !best.has(m[0])) best.set(m[0], x.id)
+    }
+    for (const p of FAMILIES[own[1]]) {
+      if (best.has(p)) out.push(best.get(p))
+      if (out.length >= n) break
+    }
+  }
+  if (out.length < n) {
+    for (const id of suggestBackups(ex, list, n, x => allowed(x) && !exclude.includes(x.id))) {
+      if (!out.includes(id)) out.push(id)
+      if (out.length >= n) break
+    }
+  }
+  return out
+}
+
+/**
+ * Fill in a rotation for each slot of `routine` that has none, or still holds the
+ * equipment-only list the first version of the switch filled in (bench, dumbbell bench, cable
+ * bench). A list picked by hand is kept. `fill` is `{ index, list, allowed }`; returns how many
+ * slots it filled.
+ */
+export function fillRotation(routine, { index, list, allowed = () => true }) {
+  let added = 0
+  const inRoutine = () => (routine.ex || []).flatMap(slot => [slot.id, ...(slot.subs || [])])
+  for (const slot of routine.ex || []) {
+    const subs = slot.subs || []
+    const ring = [slot.id, ...subs]
+    const oldAuto = subs.length > 0 && ring.some(id => index[id] && sameSet(ring, [id, ...suggestBackups(index[id], list, 2)]))
+    if (subs.length && !oldAuto) continue
+    const ex = index[slot.id]
+    if (!ex) continue
+    const mine = new Set(ring)
+    const next = suggestRotation(ex, list, 3, allowed, inRoutine().filter(id => !mine.has(id)))
+    if (!next.length || sameSet(next, subs)) continue
+    slot.subs = next
+    added++
+  }
+  return added
+}
+
+const sameSet = (a, b) => a.length === b.length && a.every(id => b.includes(id))
